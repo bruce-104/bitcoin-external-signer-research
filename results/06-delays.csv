@@ -1,0 +1,17 @@
+route,restart,psbt,stage,timeout_at,epoch_at_timeout,pending_check,installed_epoch,second_process,decision,late_reply,service_restarts,recovery_provider_calls,signing_requests,receipt_before_reply,receipt_after_reply
+command,ipc,0,reservation,committed,1,already_committed,1,installed_before_delivery,hold,isolated,0,0,0,not_found,not_found
+command,ipc,0,completion,committed,2,already_committed,2,installed_before_delivery,recovered,isolated,0,0,1,complete,complete
+command,ipc,0,reservation,queued,0,held,1,installed_before_delivery,hold,isolated,0,0,0,not_found,not_found
+command,ipc,0,completion,queued,1,held,2,installed_before_delivery,recovered,isolated,0,0,1,complete,complete
+command,ipc,2,reservation,committed,1,already_committed,1,installed_before_delivery,hold,isolated,0,0,0,not_found,not_found
+command,ipc,2,completion,committed,2,already_committed,2,installed_before_delivery,recovered,isolated,0,0,1,complete,complete
+command,ipc,2,reservation,queued,0,held,1,installed_before_delivery,hold,isolated,0,0,0,not_found,not_found
+command,ipc,2,completion,queued,1,held,2,installed_before_delivery,recovered,isolated,0,0,1,complete,complete
+ipc,command,0,reservation,committed,1,already_committed,1,installed_before_delivery,hold,isolated,0,0,0,not_found,not_found
+ipc,command,0,completion,committed,2,already_committed,2,installed_before_delivery,recovered,isolated,0,0,1,complete,complete
+ipc,command,0,reservation,queued,0,held,1,installed_before_delivery,hold,isolated,0,0,0,not_found,not_found
+ipc,command,0,completion,queued,1,held,2,installed_before_delivery,recovered,isolated,0,0,1,complete,complete
+ipc,command,2,reservation,committed,1,already_committed,1,installed_before_delivery,hold,isolated,0,0,0,not_found,not_found
+ipc,command,2,completion,committed,2,already_committed,2,installed_before_delivery,recovered,isolated,0,0,1,complete,complete
+ipc,command,2,reservation,queued,0,held,1,installed_before_delivery,hold,isolated,0,0,0,not_found,not_found
+ipc,command,2,completion,queued,1,held,2,installed_before_delivery,recovered,isolated,0,0,1,complete,complete

@@ -1,0 +1,31 @@
+test_authority_contains_only_position_and_digest (__main__.CheckpointTests.test_authority_contains_only_position_and_digest) ... ok
+test_backup_layout (__main__.CheckpointTests.test_backup_layout) ... ok
+test_cannot_reset_enrollment (__main__.CheckpointTests.test_cannot_reset_enrollment) ... ok
+test_completion_after_commit (__main__.CheckpointTests.test_completion_after_commit) ... ok
+test_different_payment_copy_race (__main__.CheckpointTests.test_different_payment_copy_race) ... ok
+test_distinct_enrollment_same_epoch (__main__.CheckpointTests.test_distinct_enrollment_same_epoch) ... ok
+test_exit_after_checkpoint (__main__.CheckpointTests.test_exit_after_checkpoint) ... ok
+test_exit_after_installation (__main__.CheckpointTests.test_exit_after_installation) ... ok
+test_exit_after_preparation (__main__.CheckpointTests.test_exit_after_preparation) ... ok
+test_hold_does_not_advance (__main__.CheckpointTests.test_hold_does_not_advance) ... ok
+test_interrupted_completion (__main__.CheckpointTests.test_interrupted_completion) ... ok
+test_interrupted_retirement (__main__.CheckpointTests.test_interrupted_retirement) ... ok
+test_lost_final_ack (__main__.CheckpointTests.test_lost_final_ack) ... ok
+test_lost_retirement_ack (__main__.CheckpointTests.test_lost_retirement_ack) ... ok
+test_no_client_copy (__main__.CheckpointTests.test_no_client_copy) ... ok
+test_no_implicit_provision (__main__.CheckpointTests.test_no_implicit_provision) ... ok
+test_no_matching_staged_copy (__main__.CheckpointTests.test_no_matching_staged_copy) ... ok
+test_offline_service (__main__.CheckpointTests.test_offline_service) ... ok
+test_recovery_rejects_stale_before_reads (__main__.CheckpointTests.test_recovery_rejects_stale_before_reads) ... ok
+test_reservation_after_commit (__main__.CheckpointTests.test_reservation_after_commit) ... ok
+test_reservation_before_commit (__main__.CheckpointTests.test_reservation_before_commit) ... ok
+test_restored_copy_race (__main__.CheckpointTests.test_restored_copy_race) ... ok
+test_same_file_race (__main__.CheckpointTests.test_same_file_race) ... ok
+test_transitions_and_noop (__main__.CheckpointTests.test_transitions_and_noop) ... ok
+test_two_writers_both_prepared (__main__.CheckpointTests.test_two_writers_both_prepared) ... ok
+test_wrong_scope (__main__.CheckpointTests.test_wrong_scope) ... ok
+
+----------------------------------------------------------------------
+Ran 26 tests in 7.928s
+
+OK

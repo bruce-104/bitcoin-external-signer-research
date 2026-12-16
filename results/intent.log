@@ -1,0 +1,19 @@
+test_before_send (__main__.Intents.test_before_send) ... ok
+test_completion_still_spent (__main__.Intents.test_completion_still_spent) ... ok
+test_late_delivery_after_withdrawal (__main__.Intents.test_late_delivery_after_withdrawal) ... ok
+test_legacy_note (__main__.Intents.test_legacy_note) ... ok
+test_missing_prepared_copy (__main__.Intents.test_missing_prepared_copy) ... ok
+test_other_history_advanced (__main__.Intents.test_other_history_advanced) ... ok
+test_retired_inbox (__main__.Intents.test_retired_inbox) ... ok
+test_retirement_preserves_completion (__main__.Intents.test_retirement_preserves_completion) ... ok
+test_service_already_accepted (__main__.Intents.test_service_already_accepted) ... ok
+test_service_already_committed (__main__.Intents.test_service_already_committed) ... ok
+test_service_offline (__main__.Intents.test_service_offline) ... ok
+test_stop_after_confirmation (__main__.Intents.test_stop_after_confirmation) ... ok
+test_stop_during_cleanup (__main__.Intents.test_stop_during_cleanup) ... ok
+test_two_reconcilers (__main__.Intents.test_two_reconcilers) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 9.198s
+
+OK

@@ -1,0 +1,9 @@
+route,restart,psbt,stop,epoch_before,epoch_after_withdrawal,initial_signing_before_stop,signer_calls_during_withdrawal,explicit_new_submission,repeat_signer_calls,service_restarts,repeat_encodings_held,final_epoch,result_sha256
+command,ipc,0,reservation,0,0,0,0,1,0,0,2,2,a2f1b105cbfc40fe2ee9bba4ecbab15ecd0e5450d1ccf1b6ea6f8c7356159f14
+command,ipc,0,completion,1,1,1,0,0,0,0,2,2,a2f1b105cbfc40fe2ee9bba4ecbab15ecd0e5450d1ccf1b6ea6f8c7356159f14
+command,ipc,2,reservation,0,0,0,0,1,0,0,2,2,6321f03553d326caeb28a075f3b2f625c2554843d2e4b92f43239ff6d9dc7d29
+command,ipc,2,completion,1,1,1,0,0,0,0,2,2,6321f03553d326caeb28a075f3b2f625c2554843d2e4b92f43239ff6d9dc7d29
+ipc,command,0,reservation,0,0,0,0,1,0,0,2,2,a2f1b105cbfc40fe2ee9bba4ecbab15ecd0e5450d1ccf1b6ea6f8c7356159f14
+ipc,command,0,completion,1,1,1,0,0,0,0,2,2,a2f1b105cbfc40fe2ee9bba4ecbab15ecd0e5450d1ccf1b6ea6f8c7356159f14
+ipc,command,2,reservation,0,0,0,0,1,0,0,2,2,6321f03553d326caeb28a075f3b2f625c2554843d2e4b92f43239ff6d9dc7d29
+ipc,command,2,completion,1,1,1,0,0,0,0,2,2,6321f03553d326caeb28a075f3b2f625c2554843d2e4b92f43239ff6d9dc7d29

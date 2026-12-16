@@ -1,0 +1,859 @@
+diff --git a/doc/external-signer.md b/doc/external-signer.md
+--- a/doc/external-signer.md
++++ b/doc/external-signer.md
+@@ -10,11 +10,10 @@
+ can run as a long-lived process, connect to a `bitcoin-node` [IPC socket](multiprocess.md)
+ (`-ipcbind=unix`) and register itself via the `registerExternalSigner` method
+ of the Cap'n Proto `Init` interface (see `src/ipc/capnp/signer.capnp`). A
+-registered signer takes precedence over `-signer=<cmd>`, which remains as a
+-fallback; no additional configuration is needed. If the signer process
+-disconnects, the node reverts to `-signer` behavior on the next signer
+-operation. Unlike the command protocol below, per-device enumeration errors
+-are expected to be filtered out by the service rather than reported in-band.
++registered signer takes precedence over `-signer=<cmd>`. A partial scan
++keeps the registration. If a scan loses its IPC connection, Core clears the
++registration and reports unknown completeness. It does not retry that scan
++through the command. A later, separate request can use `-signer`.
+ 
+ With [HWI](https://github.com/bitcoin-core/HWI), which defaults to the
+ socket path in the default datadir of the chosen chain (use `--socket-path`
+@@ -64,6 +63,38 @@
+ 
+ The master key fingerprint is used to identify a device.
+ 
++The `enumeratesigners` RPC lists usable devices. A complete scan keeps the
++existing response format, including `{"signers":[]}` when none were found.
++By default an incomplete or unconfirmed scan returns RPC error `-1`. This
++keeps callers that expect a complete list from treating a single visible
++signer as the only one. The error omits raw device diagnostics.
++
++Pass `include_incomplete=true` to inspect usable entries from such a scan.
++
++```sh
++bitcoin-cli -named enumeratesigners include_incomplete=true
++```
++
++If any device reports an error, the diagnostic result keeps other usable
++devices and adds `"discovery":"incomplete"`. An empty list with this
++status means no usable device was reported.
++
++`"discovery":"unknown"` means Core could not confirm completeness, for
++example with an older registered service. In both cases Core refuses to
++select a signer automatically, including for wallet creation, address
++display and signing. Check the devices, update an older service if needed,
++and repeat discovery. A fresh complete scan is required before proceeding.
++Completeness covers the entries reported by the signer software only.
++
++When discovery prevents wallet creation, `createwallet` still returns `-1`.
++The check runs before opening a database, so a new request can use the same
++wallet name after the device setup is corrected. Invalid wallet flags keep
++their existing error codes. Address display returns `-1` on a refused selection.
++Signing a PSBT returns `-25` with a message distinguishing an empty list,
++multiple signers, an incomplete scan and an unconfirmed scan. A new scan
++does not resubmit a signing request. Filling PSBT metadata with `sign=false`
++needs no signer.
++
+ Create a wallet, this automatically imports the public keys:
+ 
+ ```sh
+@@ -155,7 +186,11 @@
+ ]
+ ```
+ 
+-The command MUST return an array, possibly empty, of entries that contain at least a `fingerprint` field.
++The command MUST return an array, possibly empty. Each usable entry MUST
++include a valid `fingerprint`. A device that could not be enumerated can
++instead return a string `error`. Core skips that entry even if it includes
++a fingerprint. A null `error` is equivalent to omitting it. A malformed
++success entry or a failed command is still an error.
+ 
+ If present, the optional `model` field is used as the device name in the `enumeratesigners` RPC result.
+ 
+diff --git a/src/common/messages.cpp b/src/common/messages.cpp
+--- a/src/common/messages.cpp
++++ b/src/common/messages.cpp
+@@ -103,6 +103,12 @@
+             return Untranslated("Specified sighash value does not match value stored in PSBT");
+         case PSBTError::EXTERNAL_SIGNER_NOT_FOUND:
+             return Untranslated("External signer not found");
++        case PSBTError::EXTERNAL_SIGNER_DISCOVERY_INCOMPLETE:
++            return _("Some external signers could not be listed. Check the devices and try again.");
++        case PSBTError::EXTERNAL_SIGNER_DISCOVERY_UNKNOWN:
++            return _("The signer service could not confirm a complete device list. Check the connection and signer software.");
++        case PSBTError::EXTERNAL_SIGNER_AMBIGUOUS:
++            return _("More than one external signer found. Please connect only one at a time.");
+         case PSBTError::EXTERNAL_SIGNER_FAILED:
+             return Untranslated("External signer failed to sign");
+         case PSBTError::UNSUPPORTED:
+diff --git a/src/common/types.h b/src/common/types.h
+--- a/src/common/types.h
++++ b/src/common/types.h
+@@ -24,6 +24,9 @@
+     UNSUPPORTED,
+     INCOMPLETE,
+     INVALID_TX,
++    EXTERNAL_SIGNER_DISCOVERY_INCOMPLETE,
++    EXTERNAL_SIGNER_DISCOVERY_UNKNOWN,
++    EXTERNAL_SIGNER_AMBIGUOUS,
+ };
+ /**
+  * Instructions for how a PSBT should be signed or filled with information.
+diff --git a/src/external_signer.cpp b/src/external_signer.cpp
+--- a/src/external_signer.cpp
++++ b/src/external_signer.cpp
+@@ -17,6 +17,7 @@
+ #include <algorithm>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <stdexcept>
+ #include <string>
+ #include <vector>
+@@ -47,47 +48,50 @@
+     return {"--chain", m_chain};
+ }
+ 
+-bool ExternalSigner::Enumerate(const std::string& command, std::vector<ExternalSigner>& signers, const std::string& chain)
+-{
++interfaces::SignerDiscovery ExternalSigner::Enumerate(const std::string& command, std::vector<ExternalSigner>& signers, const std::string& chain)
++{
++    using interfaces::SignerDiscovery;
++    // Preserve first-seen order and the existing exact fingerprint comparison.
++    std::set<std::string> seen;
++    for (const auto& signer : signers) seen.insert(signer.m_fingerprint);
+     // A signer service registered over IPC takes precedence over -signer.
+     if (auto service{GetRegisteredSignerService()}) {
+         try {
+-            for (const interfaces::ExternalSignerInfo& info : service->enumerate(chain)) {
++            SignerDiscovery status{SignerDiscovery::UNKNOWN};
++            std::vector<interfaces::ExternalSignerInfo> devices;
++            service->enumerate(chain, /*supports_status=*/true, devices, status);
++            for (const auto& info : devices) {
+                 if (info.fingerprint.size() != 8 || !IsHex(info.fingerprint)) {
+                     throw std::runtime_error("IPC external signer returned invalid fingerprint, must be 8 hex characters");
+                 }
+-                // Skip duplicate signer
+-                bool duplicate{false};
+-                for (const ExternalSigner& signer : signers) {
+-                    if (signer.m_fingerprint == info.fingerprint) duplicate = true;
+-                }
+-                if (duplicate) continue;
++                if (!seen.insert(info.fingerprint).second) continue;
+                 signers.emplace_back(service, chain, info.fingerprint, info.name);
+             }
+-            return true;
++            return status;
+         } catch (const ipc::Exception&) {
+-            // The signer process disconnected. Clear the registration and
+-            // fall back to the -signer command, if any.
+-            SetRegisteredSignerService(nullptr);
+-        }
+-    }
+-    if (command.empty()) return true;
++            // An interrupted scan must not select a different provider within this request.
++            SetRegisteredSignerService(nullptr);
++            return SignerDiscovery::UNKNOWN;
++        }
++    }
++    if (command.empty()) return SignerDiscovery::UNKNOWN;
+ 
+     // Call <command> enumerate
+-    std::vector<std::string> cmd_args = Cat(subprocess::util::split(command), {"enumerate"});
+-
+-    const UniValue result = RunCommandParseJSON(cmd_args, "");
++    const auto args = subprocess::util::split(command);
++    const UniValue result = RunCommandParseJSON(Cat(args, {"enumerate"}), "");
+     if (!result.isArray()) {
+         throw std::runtime_error(strprintf("'%s' received invalid response, expected array of signers", command));
+     }
++    auto status{SignerDiscovery::COMPLETE};
+     for (const UniValue& signer : result.getValues()) {
+-        // Check for error
++        // An error describes this device, even if it also supplied a fingerprint.
+         const UniValue& error = signer.find_value("error");
+         if (!error.isNull()) {
+             if (!error.isStr()) {
+                 throw std::runtime_error(strprintf("'%s' error", command));
+             }
+-            throw std::runtime_error(strprintf("'%s' error: %s", command, error.getValStr()));
++            status = SignerDiscovery::INCOMPLETE;
++            continue;
+         }
+         // Check if fingerprint is present
+         const UniValue& fingerprint = signer.find_value("fingerprint");
+@@ -98,20 +102,15 @@
+         if (fingerprintStr.size() != 8 || !IsHex(fingerprintStr)) {
+             throw std::runtime_error(strprintf("'%s' received invalid fingerprint, must be 8 hex characters", command));
+         }
+-        // Skip duplicate signer
+-        bool duplicate = false;
+-        for (const ExternalSigner& signer : signers) {
+-            if (signer.m_fingerprint.compare(fingerprintStr) == 0) duplicate = true;
+-        }
+-        if (duplicate) continue;
++        if (!seen.insert(fingerprintStr).second) continue;
+         std::string name;
+         const UniValue& model_field = signer.find_value("model");
+         if (model_field.isStr() && model_field.getValStr() != "") {
+             name += model_field.getValStr();
+         }
+-        signers.emplace_back(subprocess::util::split(command), chain, fingerprintStr, name);
+-    }
+-    return true;
++        signers.emplace_back(args, chain, fingerprintStr, name);
++    }
++    return status;
+ }
+ 
+ UniValue ExternalSigner::DisplayAddress(const std::string& descriptor) const
+diff --git a/src/external_signer.h b/src/external_signer.h
+--- a/src/external_signer.h
++++ b/src/external_signer.h
+@@ -49,12 +49,12 @@
+     //! Name of signer
+     std::string m_name;
+ 
+-    //! Obtain a list of signers. Calls `<command> enumerate`.
++    //! Obtain the usable signers and the completeness of this scan.
+     //! @param[in]              command the command which handles interaction with the external signer
+     //! @param[in,out] signers  vector to which new signers (with a unique master key fingerprint) are added
+     //! @param chain            "main", "test", "signet", "regtest" or "testnet4"
+-    //! @returns success
+-    static bool Enumerate(const std::string& command, std::vector<ExternalSigner>& signers, const std::string& chain);
++    //! @returns Only COMPLETE permits automatic signer selection.
++    [[nodiscard]] static interfaces::SignerDiscovery Enumerate(const std::string& command, std::vector<ExternalSigner>& signers, const std::string& chain);
+ 
+     //! Display address on the device. Calls `<command> --fingerprint <fingerprint> --chain <chain>
+     //! displayaddress --desc <descriptor>`.
+diff --git a/src/interfaces/external_signer.h b/src/interfaces/external_signer.h
+--- a/src/interfaces/external_signer.h
++++ b/src/interfaces/external_signer.h
+@@ -14,6 +14,9 @@
+ 
+ namespace interfaces {
+ 
++//! Matches SignerDiscovery in signer.capnp. Old services leave the new field unset.
++enum class SignerDiscovery : uint16_t { UNKNOWN = 0, COMPLETE = 1, INCOMPLETE = 2 };
++
+ //! Interface to an external signing service such as HWI, which registers
+ //! itself over IPC via Init::registerExternalSigner. Methods mirror the
+ //! commands described in doc/external-signer.md.
+@@ -26,8 +29,11 @@
+ public:
+     virtual ~ExternalSignerService() = default;
+ 
+-    //! List available signing devices.
+-    virtual std::vector<ExternalSignerInfo> enumerate(const std::string& chain) = 0;
++    //! List usable devices. A partial list is safe to return only to a status-aware caller.
++    virtual void enumerate(const std::string& chain,
++                           bool supports_status,
++                           std::vector<ExternalSignerInfo>& signers,
++                           SignerDiscovery& status) = 0;
+ 
+     //! Get receive and change descriptors for a BIP44 account.
+     virtual bool getDescriptors(const std::string& fingerprint,
+diff --git a/src/ipc/capnp/signer.capnp b/src/ipc/capnp/signer.capnp
+--- a/src/ipc/capnp/signer.capnp
++++ b/src/ipc/capnp/signer.capnp
+@@ -11,6 +11,13 @@
+ $Proxy.include("interfaces/external_signer.h");
+ $Proxy.includeTypes("ipc/capnp/signer-types.h");
+ 
++# The zero default is a peer predating discovery status.
++enum SignerDiscovery {
++    unknown @0;
++    complete @1;
++    incomplete @2;
++}
++
+ struct SignerInfo $Proxy.wrap("interfaces::ExternalSignerInfo") {
+     fingerprint @0 :Text;
+     name @1 :Text;
+@@ -22,7 +29,7 @@
+ # destroy method: the capability lives for as long as the registration, and
+ # its teardown must not make remote calls.
+ interface ExternalSignerService $Proxy.wrap("interfaces::ExternalSignerService") {
+-    enumerate @0 (chain :Text) -> (result :List(SignerInfo));
++    enumerate @0 (chain :Text, supportsStatus :Bool) -> (signers :List(SignerInfo), status :SignerDiscovery);
+     getDescriptors @1 (fingerprint :Text, chain :Text, account :Int32) -> (receive :List(Text), internal :List(Text), error :Text, result :Bool);
+     displayAddress @2 (fingerprint :Text, chain :Text, descriptor :Text) -> (address :Text, error :Text, result :Bool);
+     signTransaction @3 (fingerprint :Text, chain :Text, psbt :Data) -> (signedPsbt :Data, error :Text, result :Bool);
+diff --git a/src/node/interfaces.cpp b/src/node/interfaces.cpp
+--- a/src/node/interfaces.cpp
++++ b/src/node/interfaces.cpp
+@@ -10,7 +10,9 @@
+ #include <chainparams.h>
+ #include <coins.h>
+ #include <common/args.h>
++#include <common/messages.h>
+ #include <common/settings.h>
++#include <common/types.h>
+ #include <consensus/amount.h>
+ #include <consensus/merkle.h>
+ #include <consensus/validation.h>
+@@ -81,6 +83,7 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <stdexcept>
+ #include <string>
+ #include <tuple>
+ #include <utility>
+@@ -279,7 +282,13 @@
+         std::vector<ExternalSigner> signers = {};
+         const std::string command = args().GetArg("-signer", "");
+         if (command == "" && !GetRegisteredSignerService()) return {};
+-        ExternalSigner::Enumerate(command, signers, Params().GetChainTypeString());
++        const auto status = ExternalSigner::Enumerate(command, signers, Params().GetChainTypeString());
++        if (status != interfaces::SignerDiscovery::COMPLETE) {
++            const auto reason = status == interfaces::SignerDiscovery::INCOMPLETE
++                ? common::PSBTError::EXTERNAL_SIGNER_DISCOVERY_INCOMPLETE
++                : common::PSBTError::EXTERNAL_SIGNER_DISCOVERY_UNKNOWN;
++            throw std::runtime_error(common::PSBTErrorString(reason).translated);
++        }
+         std::vector<std::unique_ptr<interfaces::ExternalSigner>> result;
+         result.reserve(signers.size());
+         for (auto& signer : signers) {
+diff --git a/src/qt/sendcoinsdialog.cpp b/src/qt/sendcoinsdialog.cpp
+--- a/src/qt/sendcoinsdialog.cpp
++++ b/src/qt/sendcoinsdialog.cpp
+@@ -17,6 +17,8 @@
+ #include <qt/sendcoinsentry.h>
+ 
+ #include <chainparams.h>
++#include <common/messages.h>
++#include <common/types.h>
+ #include <interfaces/node.h>
+ #include <key_io.h>
+ #include <node/interface_ui.h>
+@@ -436,6 +438,12 @@
+         err = model->wallet().fillPSBT({.sign = true, .bip32_derivs = true}, /*n_signed=*/nullptr, psbtx, complete);
+     } catch (const std::runtime_error& e) {
+         QMessageBox::critical(nullptr, tr("Sign failed"), e.what());
++        return false;
++    }
++    if (err == PSBTError::EXTERNAL_SIGNER_DISCOVERY_INCOMPLETE ||
++        err == PSBTError::EXTERNAL_SIGNER_DISCOVERY_UNKNOWN ||
++        err == PSBTError::EXTERNAL_SIGNER_AMBIGUOUS) {
++        QMessageBox::warning(this, tr("External signer"), QString::fromStdString(common::PSBTErrorString(*err).translated));
+         return false;
+     }
+     if (err == PSBTError::EXTERNAL_SIGNER_NOT_FOUND) {
+diff --git a/src/rpc/client.cpp b/src/rpc/client.cpp
+--- a/src/rpc/client.cpp
++++ b/src/rpc/client.cpp
+@@ -295,6 +295,7 @@
+     { "importmempool", 1, "apply_unbroadcast_set" },
+     { "importdescriptors", 0, "requests" },
+     { "listdescriptors", 0, "private" },
++    { "enumeratesigners", 0, "include_incomplete" },
+     { "verifychain", 0, "checklevel" },
+     { "verifychain", 1, "nblocks" },
+     { "getblockstats", 0, "hash_or_height", ParamFormat::JSON_OR_STRING },
+diff --git a/src/rpc/external_signer.cpp b/src/rpc/external_signer.cpp
+--- a/src/rpc/external_signer.cpp
++++ b/src/rpc/external_signer.cpp
+@@ -5,12 +5,15 @@
+ #include <bitcoin-build-config.h> // IWYU pragma: keep
+ 
+ #include <common/args.h>
++#include <common/messages.h>
++#include <common/types.h>
+ #include <common/system.h>
+ #include <external_signer.h>
+ #include <rpc/protocol.h>
+ #include <rpc/server.h>
+ #include <rpc/util.h>
+ #include <util/strencodings.h>
++#include <util/translation.h>
+ 
+ #include <string>
+ #include <vector>
+@@ -20,8 +23,12 @@
+ static RPCMethod enumeratesigners()
+ {
+     return RPCMethod{"enumeratesigners",
+-        "Returns a list of external signers from -signer. Signers with duplicate master key fingerprints are skipped.",
+-        {},
++        "Lists usable external signers from the command or registered service. Duplicate fingerprints are skipped.",
++        {
++            {"include_incomplete", RPCArg::Type::BOOL, RPCArg::Default{false},
++             "Return usable signers and discovery status when the list may be incomplete. "
++             "For inspection only. This does not allow wallet selection."},
++        },
+         RPCResult{
+             RPCResult::Type::OBJ, "", "",
+             {
+@@ -32,23 +39,28 @@
+                         {RPCResult::Type::STR_HEX, "fingerprint", "Master key fingerprint"},
+                         {RPCResult::Type::STR, "name", "Device name, the model returned by the signer"},
+                     }},
+-                },
+-                }
++                }},
++                {RPCResult::Type::STR, "discovery", /*optional=*/true,
++                 "Omitted for a complete scan. 'incomplete' means some devices could not be listed. "
++                 "'unknown' means the service did not confirm completeness. Neither permits automatic selection."},
+             }
+         },
+         RPCExamples{
+             HelpExampleCli("enumeratesigners", "")
++            + HelpExampleCli("enumeratesigners", "true")
+             + HelpExampleRpc("enumeratesigners", "")
+         },
+         [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+         {
++            const bool include_incomplete{self.Arg<bool>("include_incomplete")};
+             const std::string command = gArgs.GetArg("-signer", "");
+             if (command == "" && !GetRegisteredSignerService()) throw JSONRPCError(RPC_MISC_ERROR, "Error: restart bitcoind with -signer=<cmd>");
+             const std::string chain = gArgs.GetChainTypeString();
+             UniValue signers_res = UniValue::VARR;
++            interfaces::SignerDiscovery discovery{interfaces::SignerDiscovery::UNKNOWN};
+             try {
+                 std::vector<ExternalSigner> signers;
+-                ExternalSigner::Enumerate(command, signers, chain);
++                discovery = ExternalSigner::Enumerate(command, signers, chain);
+                 for (const ExternalSigner& signer : signers) {
+                     UniValue signer_res = UniValue::VOBJ;
+                     signer_res.pushKV("fingerprint", signer.m_fingerprint);
+@@ -58,8 +70,21 @@
+             } catch (const std::exception& e) {
+                 throw JSONRPCError(RPC_MISC_ERROR, e.what());
+             }
++            // Existing callers may treat a single visible entry as the only signer.
++            if (!include_incomplete && discovery != interfaces::SignerDiscovery::COMPLETE) {
++                if (discovery == interfaces::SignerDiscovery::INCOMPLETE && signers_res.empty()) {
++                    throw JSONRPCError(RPC_MISC_ERROR, "Usable signer fingerprint not found. The device list is incomplete.");
++                }
++                const auto reason = discovery == interfaces::SignerDiscovery::INCOMPLETE
++                    ? common::PSBTError::EXTERNAL_SIGNER_DISCOVERY_INCOMPLETE
++                    : common::PSBTError::EXTERNAL_SIGNER_DISCOVERY_UNKNOWN;
++                throw JSONRPCError(RPC_MISC_ERROR, common::PSBTErrorString(reason).original);
++            }
+             UniValue result(UniValue::VOBJ);
+             result.pushKV("signers", std::move(signers_res));
++            if (discovery != interfaces::SignerDiscovery::COMPLETE) {
++                result.pushKV("discovery", discovery == interfaces::SignerDiscovery::INCOMPLETE ? "incomplete" : "unknown");
++            }
+             return result;
+         }
+     };
+diff --git a/src/wallet/db.h b/src/wallet/db.h
+--- a/src/wallet/db.h
++++ b/src/wallet/db.h
+@@ -197,6 +197,7 @@
+     FAILED_ENCRYPT,
+     FAILED_INVALID_BACKUP_FILE,
+     FAILED_NEW_UNNAMED,
++    FAILED_SIGNER_DISCOVERY,
+ };
+ 
+ /** Recursively list database paths in directory. */
+diff --git a/src/wallet/external_signer_scriptpubkeyman.cpp b/src/wallet/external_signer_scriptpubkeyman.cpp
+--- a/src/wallet/external_signer_scriptpubkeyman.cpp
++++ b/src/wallet/external_signer_scriptpubkeyman.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include <chainparams.h>
+ #include <common/args.h>
++#include <common/messages.h>
++#include <common/types.h>
+ #include <common/system.h>
+ #include <external_signer.h>
+ #include <node/types.h>
+@@ -52,15 +54,28 @@
+     return spkm;
+ }
+ 
+- util::Result<ExternalSigner> ExternalSignerScriptPubKeyMan::GetExternalSigner() {
++util::Result<ExternalSigner> ExternalSignerScriptPubKeyMan::GetExternalSigner(PSBTError* failure)
++{
++    using interfaces::SignerDiscovery;
++    const auto refuse = [failure](PSBTError reason) -> util::Result<ExternalSigner> {
++        if (failure) *failure = reason;
++        return util::Error{common::PSBTErrorString(reason)};
++    };
+     const std::string command = gArgs.GetArg("-signer", "");
+-    if (command == "" && !GetRegisteredSignerService()) return util::Error{Untranslated("restart bitcoind with -signer=<cmd>")};
++    if (command.empty() && !GetRegisteredSignerService()) {
++        if (failure) *failure = PSBTError::EXTERNAL_SIGNER_NOT_FOUND;
++        return util::Error{Untranslated("restart bitcoind with -signer=<cmd>")};
++    }
+     std::vector<ExternalSigner> signers;
+-    ExternalSigner::Enumerate(command, signers, Params().GetChainTypeString());
+-    if (signers.empty()) return util::Error{Untranslated("No external signers found")};
+-    // TODO: add fingerprint argument instead of failing in case of multiple signers.
+-    if (signers.size() > 1) return util::Error{Untranslated("More than one external signer found. Please connect only one at a time.")};
+-    return signers[0];
++    const auto status = ExternalSigner::Enumerate(command, signers, Params().GetChainTypeString());
++    if (status == SignerDiscovery::INCOMPLETE) return refuse(PSBTError::EXTERNAL_SIGNER_DISCOVERY_INCOMPLETE);
++    if (status != SignerDiscovery::COMPLETE) return refuse(PSBTError::EXTERNAL_SIGNER_DISCOVERY_UNKNOWN);
++    if (signers.empty()) {
++        if (failure) *failure = PSBTError::EXTERNAL_SIGNER_NOT_FOUND;
++        return util::Error{Untranslated("No external signers found")};
++    }
++    if (signers.size() > 1) return refuse(PSBTError::EXTERNAL_SIGNER_AMBIGUOUS);
++    return std::move(signers.front());
+ }
+ 
+ util::Result<void> ExternalSignerScriptPubKeyMan::DisplayAddress(const CTxDestination& dest, const ExternalSigner &signer) const
+@@ -99,10 +114,11 @@
+     }
+     if (complete) return {};
+ 
+-    auto signer{GetExternalSigner()};
++    PSBTError failure{PSBTError::EXTERNAL_SIGNER_NOT_FOUND};
++    auto signer{GetExternalSigner(&failure)};
+     if (!signer) {
+         LogWarning("%s", util::ErrorString(signer).original);
+-        return PSBTError::EXTERNAL_SIGNER_NOT_FOUND;
++        return failure;
+     }
+ 
+     std::string failure_reason;
+diff --git a/src/wallet/external_signer_scriptpubkeyman.h b/src/wallet/external_signer_scriptpubkeyman.h
+--- a/src/wallet/external_signer_scriptpubkeyman.h
++++ b/src/wallet/external_signer_scriptpubkeyman.h
+@@ -29,7 +29,8 @@
+     static std::unique_ptr<ExternalSignerScriptPubKeyMan> LoadFromStorage(WalletStorage& storage, WalletDescriptor& descriptor, int64_t keypool_size, const KeyMap& keys, const CryptedKeyMap& ckeys);
+     static std::unique_ptr<ExternalSignerScriptPubKeyMan> CreateNew(WalletStorage& storage, WalletBatch& batch, int64_t keypool_size, std::unique_ptr<Descriptor> desc);
+ 
+-  static util::Result<ExternalSigner> GetExternalSigner();
++    //! When requested, report the selection failure to the PSBT caller.
++    static util::Result<ExternalSigner> GetExternalSigner(common::PSBTError* failure = nullptr);
+ 
+   /**
+   * Display address on the device and verify that the returned value matches.
+diff --git a/src/wallet/rpc/util.cpp b/src/wallet/rpc/util.cpp
+--- a/src/wallet/rpc/util.cpp
++++ b/src/wallet/rpc/util.cpp
+@@ -143,6 +143,10 @@
+             case DatabaseStatus::FAILED_INVALID_BACKUP_FILE:
+                 code = RPC_INVALID_PARAMETER;
+                 break;
++            case DatabaseStatus::FAILED_SIGNER_DISCOVERY:
++                // Preserve the RPC code previously returned for signer discovery exceptions.
++                code = RPC_MISC_ERROR;
++                break;
+             case DatabaseStatus::FAILED_ENCRYPT:
+                 code = RPC_WALLET_ENCRYPTION_FAILED;
+                 break;
+diff --git a/src/wallet/wallet.cpp b/src/wallet/wallet.cpp
+--- a/src/wallet/wallet.cpp
++++ b/src/wallet/wallet.cpp
+@@ -384,6 +384,13 @@
+     return wallet;
+ }
+ 
++static ExternalSigner RequireExternalSigner()
++{
++    auto signer{ExternalSignerScriptPubKeyMan::GetExternalSigner()};
++    if (!signer) throw std::runtime_error(util::ErrorString(signer).original);
++    return std::move(*signer);
++}
++
+ std::shared_ptr<CWallet> CreateWallet(WalletContext& context, const std::string& name, std::optional<bool> load_on_start, DatabaseOptions& options, DatabaseStatus& status, bilingual_str& error, std::vector<bilingual_str>& warnings)
+ {
+     // Wallet must have a non-empty name
+@@ -414,6 +421,25 @@
+         error = Untranslated("Passphrase provided but private keys are disabled. A passphrase is only used to encrypt private keys, so cannot be used for wallets with private keys disabled.");
+         status = DatabaseStatus::FAILED_CREATE;
+         return nullptr;
++    }
++
++    // A partial scan must leave the wallet name available for a fresh request.
++    // Use this selection only for this creation, without enumerating twice.
++    std::optional<ExternalSigner> signer;
++    if (wallet_creation_flags & WALLET_FLAG_EXTERNAL_SIGNER) {
++        try {
++            auto selected{ExternalSignerScriptPubKeyMan::GetExternalSigner()};
++            if (!selected) {
++                error = util::ErrorString(selected);
++                status = DatabaseStatus::FAILED_SIGNER_DISCOVERY;
++                return nullptr;
++            }
++            signer.emplace(std::move(*selected));
++        } catch (const std::runtime_error& e) {
++            error = Untranslated(e.what());
++            status = DatabaseStatus::FAILED_SIGNER_DISCOVERY;
++            return nullptr;
++        }
+     }
+ 
+     // Wallet::Verify will check if we're trying to create a wallet with a duplicate name.
+@@ -426,7 +452,7 @@
+ 
+     // Make the wallet
+     context.chain->initMessage(_("Creating wallet…"));
+-    std::shared_ptr<CWallet> wallet = CWallet::CreateNew(context, name, std::move(database), wallet_creation_flags, born_encrypted, error, warnings);
++    std::shared_ptr<CWallet> wallet = CWallet::CreateNew(context, name, std::move(database), wallet_creation_flags, born_encrypted, error, warnings, signer ? &*signer : nullptr);
+     if (!wallet) {
+         error = Untranslated("Wallet creation failed.") + Untranslated(" ") + error;
+         status = DatabaseStatus::FAILED_CREATE;
+@@ -2738,7 +2764,7 @@
+             continue;
+         }
+         auto signer{ExternalSignerScriptPubKeyMan::GetExternalSigner()};
+-        if (!signer) throw std::runtime_error(util::ErrorString(signer).original);
++        if (!signer) return util::Error{util::ErrorString(signer)};
+         return signer_spk_man->DisplayAddress(dest, *signer);
+     }
+     return util::Error{_("There is no ScriptPubKeyManager for this address")};
+@@ -3107,7 +3133,7 @@
+     return true;
+ }
+ 
+-std::shared_ptr<CWallet> CWallet::CreateNew(WalletContext& context, const std::string& name, std::unique_ptr<WalletDatabase> database, uint64_t wallet_creation_flags, bool born_encrypted, bilingual_str& error, std::vector<bilingual_str>& warnings)
++std::shared_ptr<CWallet> CWallet::CreateNew(WalletContext& context, const std::string& name, std::unique_ptr<WalletDatabase> database, uint64_t wallet_creation_flags, bool born_encrypted, bilingual_str& error, std::vector<bilingual_str>& warnings, ExternalSigner* signer)
+ {
+     interfaces::Chain* chain = context.chain;
+     const std::string& walletFile = database->Filename();
+@@ -3138,7 +3164,7 @@
+ 
+         // Born encrypted wallets will have their keys generated later
+         if (!born_encrypted) {
+-            walletInstance->SetupWalletGeneration();
++            walletInstance->SetupWalletGeneration(signer);
+         }
+ 
+         if (chain) {
+@@ -3650,7 +3676,7 @@
+     SetupDescriptorScriptPubKeyMans(batch, master_key);
+ }
+ 
+-void CWallet::SetupDescriptorScriptPubKeyMans()
++void CWallet::SetupDescriptorScriptPubKeyMans(ExternalSigner* signer)
+ {
+     AssertLockHeld(cs_wallet);
+ 
+@@ -3660,12 +3686,9 @@
+             return true;
+         })) throw std::runtime_error("Error: cannot process db transaction for descriptors setup");
+     } else {
+-        auto signer = ExternalSignerScriptPubKeyMan::GetExternalSigner();
+-        if (!signer) throw std::runtime_error(util::ErrorString(signer).original);
+-
+-        // TODO: add account parameter
+-        int account = 0;
+-        UniValue signer_res = signer->GetDescriptors(account);
++        // Direct setup outside CreateWallet still needs a fresh, complete scan.
++        const int account{0}; // TODO: add account parameter
++        UniValue signer_res = signer ? signer->GetDescriptors(account) : RequireExternalSigner().GetDescriptors(account);
+ 
+         if (!signer_res.isObject()) throw std::runtime_error(std::string(__func__) + ": Unexpected result");
+ 
+@@ -3700,7 +3723,7 @@
+     }
+ }
+ 
+-void CWallet::SetupWalletGeneration()
++void CWallet::SetupWalletGeneration(ExternalSigner* signer)
+ {
+     AssertLockHeld(cs_wallet);
+     // Skip setup for non-external-signer wallets that are either blank
+@@ -3709,7 +3732,7 @@
+         (IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET) || IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS))) {
+         return;
+     }
+-    SetupDescriptorScriptPubKeyMans();
++    SetupDescriptorScriptPubKeyMans(signer);
+ }
+ 
+ void CWallet::AddActiveScriptPubKeyMan(uint256 id, OutputType type, bool internal)
+diff --git a/src/wallet/wallet.h b/src/wallet/wallet.h
+--- a/src/wallet/wallet.h
++++ b/src/wallet/wallet.h
+@@ -57,6 +57,7 @@
+ class CKeyID;
+ class CPubKey;
+ class Coin;
++class ExternalSigner;
+ class SigningProvider;
+ enum class MemPoolRemovalReason;
+ enum class SigningResult;
+@@ -880,7 +881,7 @@
+     static bool LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContext& context, bilingual_str& error, std::vector<bilingual_str>& warnings);
+ 
+     /* Initializes, creates and returns a new CWallet; returns a null pointer in case of an error */
+-    static std::shared_ptr<CWallet> CreateNew(WalletContext& context, const std::string& name, std::unique_ptr<WalletDatabase> database, uint64_t wallet_creation_flags, bool born_encrypted, bilingual_str& error, std::vector<bilingual_str>& warnings);
++    static std::shared_ptr<CWallet> CreateNew(WalletContext& context, const std::string& name, std::unique_ptr<WalletDatabase> database, uint64_t wallet_creation_flags, bool born_encrypted, bilingual_str& error, std::vector<bilingual_str>& warnings, ExternalSigner* signer = nullptr);
+ 
+     /* Initializes, loads, and returns a CWallet from an existing wallet; returns a null pointer in case of an error */
+     static std::shared_ptr<CWallet> LoadExisting(WalletContext& context, const std::string& name, std::unique_ptr<WalletDatabase> database, bilingual_str& error, std::vector<bilingual_str>& warnings);
+@@ -1037,13 +1038,13 @@
+     DescriptorScriptPubKeyMan& SetupDescriptorScriptPubKeyMan(WalletBatch& batch, const CExtKey& master_key, const OutputType& output_type, bool internal) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+     //! Create new DescriptorScriptPubKeyMans and add them to the wallet
+     void SetupDescriptorScriptPubKeyMans(WalletBatch& batch, const CExtKey& master_key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+-    void SetupDescriptorScriptPubKeyMans() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
++    void SetupDescriptorScriptPubKeyMans(ExternalSigner* signer = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+ 
+     //! Create new seed and default DescriptorScriptPubKeyMans for this wallet
+     void SetupOwnDescriptorScriptPubKeyMans(WalletBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+ 
+     //! Setup new descriptors or seed for new address generation
+-    void SetupWalletGeneration() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
++    void SetupWalletGeneration(ExternalSigner* signer = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+ 
+     //! Return the DescriptorScriptPubKeyMan for a WalletDescriptor if it is already in the wallet
+     DescriptorScriptPubKeyMan* GetDescriptorScriptPubKeyMan(const WalletDescriptor& desc) const;
+diff --git a/test/functional/rpc_signer.py b/test/functional/rpc_signer.py
+--- a/test/functional/rpc_signer.py
++++ b/test/functional/rpc_signer.py
+@@ -7,6 +7,7 @@
+ Verify that a bitcoind node can use an external signer command.
+ See also wallet_signer.py for tests that require wallet context.
+ """
++import json
+ import os
+ import platform
+ import sys
+@@ -66,11 +67,19 @@
+         )
+         self.clear_mock_result(self.nodes[1])
+ 
+-        self.set_mock_result(self.nodes[1], '0 [{"type": "trezor", "model": "trezor_t", "error": "fingerprint not found"}]')
+-        assert_raises_rpc_error(-1, 'fingerprint not found',
+-            self.nodes[1].enumeratesigners
+-        )
+-        self.clear_mock_result(self.nodes[1])
++        # Device errors describe individual entries, independent of ordering.
++        good = {"fingerprint": "00000001", "model": "trezor_t"}
++        failed = {"error": "fingerprint not found"}
++        for entries in [[], [failed], [good, failed], [failed, good], [failed, good, good]]:
++            self.set_mock_result(self.nodes[1], "0 " + json.dumps(entries))
++            expected = {"signers": [{"fingerprint": "00000001", "name": "trezor_t"}] if good in entries else []}
++            if failed in entries:
++                expected["discovery"] = "incomplete"
++                assert_raises_rpc_error(-1, "incomplete" if good not in entries else "could not be listed", self.nodes[1].enumeratesigners)
++            else:
++                assert_equal(self.nodes[1].enumeratesigners(), expected)
++            assert_equal(self.nodes[1].enumeratesigners(include_incomplete=True), expected)
++            self.clear_mock_result(self.nodes[1])
+ 
+         # Duplicate fingerprints
+         self.set_mock_result(self.nodes[1],
+diff --git a/test/functional/wallet_signer.py b/test/functional/wallet_signer.py
+--- a/test/functional/wallet_signer.py
++++ b/test/functional/wallet_signer.py
+@@ -86,6 +86,13 @@
+     def test_valid_signer(self):
+         self.log.debug(f"-signer={self.mock_signer_path()}")
+ 
++        # A failed discovery leaves the name available for a fresh attempt.
++        self.set_mock_result(self.nodes[1], '0 [{"error":"unavailable"},{"fingerprint":"00000001","model":"trezor_t"}]')
++        assert_raises_rpc_error(-1, "Some external signers could not be listed",
++            self.nodes[1].createwallet, wallet_name="hww", disable_private_keys=True, external_signer=True)
++        assert "hww" not in [w["name"] for w in self.nodes[1].listwalletdir()["wallets"]]
++        self.clear_mock_result(self.nodes[1])
++
+         # Create new wallets for an external signer.
+         # disable_private_keys and descriptors must be true:
+         assert_raises_rpc_error(-4, "Private keys must be disabled when using an external signer", self.nodes[1].createwallet, wallet_name='not_hww', disable_private_keys=False, external_signer=True)
+@@ -178,6 +185,15 @@
+ 
+         dest = self.nodes[0].getnewaddress(address_type='bech32')
+ 
++        # A partial scan after successful setup must still block selection.
++        self.set_mock_result(self.nodes[1], '0 [{"fingerprint":"00000001","model":"trezor_t"},{"error":"unavailable"}]')
++        try:
++            assert_raises_rpc_error(-1, "Some external signers could not be listed", hww.walletdisplayaddress, address1)
++            assert_raises_rpc_error(-25, "Some external signers could not be listed",
++                                    hww.send, outputs={dest: 0.5}, add_to_wallet=False)
++        finally:
++            self.clear_mock_result(self.nodes[1])
++
+         self.log.info('Test send using hww1')
+ 
+         # Spend all four address types at once. Don't broadcast the transaction
+diff --git a/test/functional/wallet_signer_ipc.py b/test/functional/wallet_signer_ipc.py
+--- a/test/functional/wallet_signer_ipc.py
++++ b/test/functional/wallet_signer_ipc.py
+@@ -100,11 +100,14 @@
+                     raise RuntimeError(f"mock signer exited with {res.returncode}: {res.stderr.strip()}")
+                 return json.loads(res.stdout)
+ 
+-            async def enumerate(self, chain, _context, **kwargs):
++            async def enumerate(self, chain, supportsStatus, _context, **kwargs):
+                 signers = self._run(["--chain", chain, "enumerate"])
+-                _context.results.result = [
++                assert supportsStatus
++                usable = [s for s in signers if s.get("error") is None]
++                _context.results.status = "complete" if len(usable) == len(signers) else "incomplete"
++                _context.results.signers = [
+                     {"fingerprint": s["fingerprint"], "name": s.get("model", "")}
+-                    for s in signers if "fingerprint" in s
++                    for s in usable
+                 ]
+ 
+             async def getDescriptors(self, fingerprint, chain, account, _context, **kwargs):
+@@ -186,6 +189,18 @@
+         asyncio.run(capnp.run(async_routine()))
+ 
+     def test_valid_signer(self):
++        # Incomplete discovery is useful for display, never for automatic wallet selection.
++        self.set_mock_result('0 [{"fingerprint":"00000001","model":"trezor_t"},{"error":"unavailable"}]')
++        assert_raises_rpc_error(-1, "Some external signers could not be listed", self.nodes[1].enumeratesigners)
++        assert_equal(self.nodes[1].enumeratesigners(include_incomplete=True), {
++            "signers": [{"fingerprint": "00000001", "name": "trezor_t"}],
++            "discovery": "incomplete",
++        })
++        assert_raises_rpc_error(-1, "Some external signers could not be listed",
++            self.nodes[1].createwallet, wallet_name="hww", disable_private_keys=True, external_signer=True)
++        assert "hww" not in [w["name"] for w in self.nodes[1].listwalletdir()["wallets"]]
++        self.clear_mock_result()
++
+         # Create new wallets for an external signer.
+         # disable_private_keys and descriptors must be true:
+         assert_raises_rpc_error(-4, "Private keys must be disabled when using an external signer", self.nodes[1].createwallet, wallet_name='not_hww', disable_private_keys=False, external_signer=True)
+@@ -234,6 +249,15 @@
+         assert_equal(hww.getwalletinfo()["txcount"], 4)
+ 
+         dest = self.nodes[0].getnewaddress(address_type='bech32')
++
++        # A partial scan after successful setup must still block selection.
++        self.set_mock_result('0 [{"fingerprint":"00000001","model":"trezor_t"},{"error":"unavailable"}]')
++        try:
++            assert_raises_rpc_error(-1, "Some external signers could not be listed", hww.walletdisplayaddress, address1)
++            assert_raises_rpc_error(-25, "Some external signers could not be listed",
++                                    hww.send, outputs={dest: 0.5}, add_to_wallet=False)
++        finally:
++            self.clear_mock_result()
+ 
+         self.log.info('Test send using hww')
+         # Spend all four address types at once. Don't broadcast the transaction
+@@ -266,8 +290,8 @@
+         self.generate(self.nodes[0], 1, sync_fun=self.sync_except_mock)
+ 
+         # The registration is cleaned up lazily: the first operation fails on
+-        # the stale capability and clears it, reporting no signers.
+-        assert_raises_rpc_error(-25, "External signer not found", hww.send, outputs=[{hww.getrawchangeaddress(): 0.5}])
++        # the stale capability and clears it, leaving completeness unknown.
++        assert_raises_rpc_error(-25, "The signer service could not confirm a complete device list", hww.send, outputs=[{hww.getrawchangeaddress(): 0.5}])
+ 
+         # With the registration cleared and no -signer command configured,
+         # further operations report that no signer is configured at all.
+@@ -290,7 +314,7 @@
+         # which reaches the node as a transport-level (ipc::Exception)
+         # failure and clears the registration.
+         self.set_mock_result("2")
+-        assert_raises_rpc_error(-1, "No external signers found",
++        assert_raises_rpc_error(-1, "The signer service could not confirm a complete device list",
+             self.nodes[1].createwallet, wallet_name='hww2', disable_private_keys=True, external_signer=True
+         )
+         self.clear_mock_result()
+@@ -300,11 +324,10 @@
+ 
+     def test_reregistered_after_throw(self):
+         self.log.info('Test recovery after a remote exception')
+-        # Note: the failed createwallet above left a partial hww2 database
+-        # behind, so use a fresh name.
+-        self.nodes[1].createwallet(wallet_name='hww3', disable_private_keys=True, external_signer=True)
+-        hww3 = self.nodes[1].get_wallet_rpc('hww3')
+-        assert_equal(hww3.getwalletinfo()["external_signer"], True)
++        # A failed scan leaves the same wallet name available.
++        self.nodes[1].createwallet(wallet_name='hww2', disable_private_keys=True, external_signer=True)
++        hww2 = self.nodes[1].get_wallet_rpc('hww2')
++        assert_equal(hww2.getwalletinfo()["external_signer"], True)
+ 
+ 
+ if __name__ == '__main__':

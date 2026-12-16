@@ -1,0 +1,132 @@
+diff --git a/hwilib/_ipc.py b/hwilib/_ipc.py
+--- a/hwilib/_ipc.py
++++ b/hwilib/_ipc.py
+@@ -91,17 +91,29 @@
+                         client.close()
+             return result
+ 
+-        async def enumerate(self, chain, _context, **kwargs):
++        async def enumerate(self, chain, _context, supportsStatus=False, **kwargs):
+             chain_enum = Chain.argparse(chain)
+             if not isinstance(chain_enum, Chain):
+                 raise Exception(f"Invalid chain: {chain}")
+             devices = commands.enumerate(password=password, chain=chain_enum, allow_emulators=allow_emulators)
+-            # The typed API carries no per-device error entries: skip
+-            # devices which failed to report a fingerprint.
+-            _context.results.result = [
+-                {"fingerprint": d["fingerprint"], "name": d.get("model", "")}
+-                for d in devices if d.get("fingerprint")
+-            ]
++            # Device diagnostics may include paths. Send only usable identities and scan status.
++            usable = []
++            incomplete = False
++            for device in devices:
++                error = device.get("error")
++                if error is not None:
++                    if not isinstance(error, str):
++                        raise ValueError("Invalid device error")
++                    incomplete = True
++                    continue
++                # Let Core validate fingerprints exactly as it does for the command.
++                fingerprint = device.get("fingerprint")
++                model = device.get("model")
++                usable.append({"fingerprint": fingerprint if isinstance(fingerprint, str) else "",
++                               "name": model if isinstance(model, str) else ""})
++            _context.results.status = "incomplete" if incomplete else "complete"
++            # A legacy caller might treat one visible device as the only device.
++            _context.results.signers = usable if supportsStatus or not incomplete else []
+ 
+         async def getDescriptors(self, fingerprint, chain, account, _context, **kwargs):
+             res = self._with_client(fingerprint, chain, lambda client: commands.getdescriptors(client, account))
+diff --git a/hwilib/ipc/schema/README.md b/hwilib/ipc/schema/README.md
+--- a/hwilib/ipc/schema/README.md
++++ b/hwilib/ipc/schema/README.md
+@@ -16,3 +16,13 @@
+ renumber fields or methods, and never call the stub methods. If this scheme
+ ever causes trouble, the fallback is to vendor Bitcoin Core's schema files
+ verbatim (plus libmultiprocess's `mp/proxy.capnp`, which they import).
++
++The `enumerate @0` request adds `supportsStatus` after `chain`. Its reply
++keeps the list first (renamed from `result` to `signers`) and appends `status`.
++The list retains its original wire position. The zero
++default `unknown` identifies a peer that did not report completeness.
++`complete` and `incomplete` describe the entries returned by HWI discovery.
++A device reporting an error is excluded, even if it supplied a fingerprint.
++No diagnostic strings or device paths are sent in the status. Older callers
++omit the flag, so HWI returns an empty list on a partial scan to avoid
++presenting a single visible device as the only candidate.
+diff --git a/hwilib/ipc/schema/signer.capnp b/hwilib/ipc/schema/signer.capnp
+--- a/hwilib/ipc/schema/signer.capnp
++++ b/hwilib/ipc/schema/signer.capnp
+@@ -2,6 +2,13 @@
+ # C++ proxy generation annotations. See README.md in this directory.
+ 
+ @0x9d361755b28835a4;
++
++# The zero default is a peer predating discovery status.
++enum SignerDiscovery {
++    unknown @0;
++    complete @1;
++    incomplete @2;
++}
+ 
+ struct SignerInfo {
+     fingerprint @0 :Text;
+@@ -9,7 +16,7 @@
+ }
+ 
+ interface ExternalSignerService {
+-    enumerate @0 (chain :Text) -> (result :List(SignerInfo));
++    enumerate @0 (chain :Text, supportsStatus :Bool) -> (signers :List(SignerInfo), status :SignerDiscovery);
+     getDescriptors @1 (fingerprint :Text, chain :Text, account :Int32) -> (receive :List(Text), internal :List(Text), error :Text, result :Bool);
+     displayAddress @2 (fingerprint :Text, chain :Text, descriptor :Text) -> (address :Text, error :Text, result :Bool);
+     signTransaction @3 (fingerprint :Text, chain :Text, psbt :Data) -> (signedPsbt :Data, error :Text, result :Bool);
+diff --git a/test/test_ipc.py b/test/test_ipc.py
+--- a/test/test_ipc.py
++++ b/test/test_ipc.py
+@@ -7,10 +7,45 @@
+ 
+ import unittest
+ from pathlib import Path
++from types import SimpleNamespace
+ from unittest.mock import patch
+ 
+ from hwilib import _ipc
+ from hwilib.common import Chain
++
++
++class TestDiscovery(unittest.IsolatedAsyncioTestCase):
++    async def scan(self, devices, aware=True):
++        schema = SimpleNamespace(ExternalSignerService=SimpleNamespace(Server=object))
++        service = _ipc.make_signer_server(schema, "", False)()
++        context = SimpleNamespace(results=SimpleNamespace())
++        with patch.object(_ipc.commands, "enumerate", return_value=devices):
++            await service.enumerate(chain="regtest", _context=context, supportsStatus=aware)
++        return context.results.status, context.results.signers
++
++    async def test_complete(self):
++        self.assertEqual(await self.scan([]), ("complete", []))
++        device = {"fingerprint": "00000001", "model": "demo", "error": None}
++        self.assertEqual(await self.scan([device]), ("complete", [{"fingerprint": "00000001", "name": "demo"}]))
++
++    async def test_error_only(self):
++        for device in [{"error": "Unavailable"}, {"fingerprint": "00000001", "error": "Locked"}]:
++            self.assertEqual(await self.scan([device]), ("incomplete", []))
++
++    async def test_partial(self):
++        good = {"fingerprint": "00000002", "model": "available"}
++        unavailable = {"error": "Unavailable", "path": "private device path"}
++        for devices in [[good, unavailable], [unavailable, good], [unavailable, good, unavailable]]:
++            self.assertEqual(await self.scan(devices), ("incomplete", [{"fingerprint": "00000002", "name": "available"}]))
++
++    async def test_legacy_caller(self):
++        good = {"fingerprint": "00000001"}
++        self.assertEqual(await self.scan([good], False), ("complete", [{"fingerprint": "00000001", "name": ""}]))
++        self.assertEqual(await self.scan([good, {"error": "Unavailable"}], False), ("incomplete", []))
++
++    async def test_invalid_error(self):
++        with self.assertRaises(ValueError):
++            await self.scan([{"error": 1}])
+ 
+ 
+ class TestDefaultSocketPath(unittest.TestCase):

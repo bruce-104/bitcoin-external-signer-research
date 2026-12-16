@@ -1,0 +1,13 @@
+test_delayed_but_in_time (__main__.Live.test_delayed_but_in_time) ... ok
+test_earlier_ack_after_next_update (__main__.Live.test_earlier_ack_after_next_update) ... ok
+test_lost_stage_remains_held (__main__.Live.test_lost_stage_remains_held) ... ok
+test_no_token_from_late_reply (__main__.Live.test_no_token_from_late_reply) ... ok
+test_queued_history_preserved (__main__.Live.test_queued_history_preserved) ... ok
+test_reply_precedes_reconciliation (__main__.Live.test_reply_precedes_reconciliation) ... ok
+test_retired (__main__.Live.test_retired) ... ok
+test_retiring (__main__.Live.test_retiring) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 5.151s
+
+OK

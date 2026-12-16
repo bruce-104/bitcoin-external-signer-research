@@ -1,0 +1,41 @@
+executable,mode,transport,psbt,scenario,sign_requests,device_calls,signature_produced,returned_to_wallet,rpc_code,outcome,restart_sign_calls
+bitcoind,command,command,0,success,1,1,True,True,,complete,
+bitcoind,command,command,0,decline,1,1,False,False,-25,External signer failed to sign,
+bitcoind,command,command,0,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+bitcoind,command,command,0,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+bitcoind,command,command,2,success,1,1,True,True,,complete,
+bitcoind,command,command,2,decline,1,1,False,False,-25,External signer failed to sign,
+bitcoind,command,command,2,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+bitcoind,command,command,2,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,command,command,0,success,1,1,True,True,,complete,
+regtest_peer,command,command,0,decline,1,1,False,False,-25,External signer failed to sign,
+regtest_peer,command,command,0,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,command,command,0,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,command,command,2,success,1,1,True,True,,complete,
+regtest_peer,command,command,2,decline,1,1,False,False,-25,External signer failed to sign,
+regtest_peer,command,command,2,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,command,command,2,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,ipc,ipc,0,success,1,1,True,True,,complete,
+regtest_peer,ipc,ipc,0,decline,1,1,False,False,-25,External signer failed to sign,
+regtest_peer,ipc,ipc,0,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,ipc,ipc,0,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,ipc,ipc,2,success,1,1,True,True,,complete,
+regtest_peer,ipc,ipc,2,decline,1,1,False,False,-25,External signer failed to sign,
+regtest_peer,ipc,ipc,2,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,ipc,ipc,2,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,auto,ipc,0,success,1,1,True,True,,complete,
+regtest_peer,auto,ipc,0,decline,1,1,False,False,-25,External signer failed to sign,
+regtest_peer,auto,ipc,0,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,auto,ipc,0,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,auto,ipc,2,success,1,1,True,True,,complete,
+regtest_peer,auto,ipc,2,decline,1,1,False,False,-25,External signer failed to sign,
+regtest_peer,auto,ipc,2,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,auto,ipc,2,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,default,ipc,0,success,1,1,True,True,,complete,
+regtest_peer,default,ipc,0,decline,1,1,False,False,-25,External signer failed to sign,
+regtest_peer,default,ipc,0,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,default,ipc,0,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,default,ipc,2,success,1,1,True,True,,complete,
+regtest_peer,default,ipc,2,decline,1,1,False,False,-25,External signer failed to sign,
+regtest_peer,default,ipc,2,before,1,0,False,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
+regtest_peer,default,ipc,2,after,1,1,True,False,-25,Signing outcome unknown. The device may have signed. Check the device and transaction before requesting another signature.,0
