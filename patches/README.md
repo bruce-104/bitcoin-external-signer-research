@@ -20,7 +20,7 @@ git apply "$research/patches/hwi.patch" &&
 python3 -B -m unittest -v test.test_ipc
 ```
 
-Expected result is eight passing tests. Five cover discovery, including both orderings of the mixed scan, the legacy caller and device errors. Three check default path handling with mocked platforms.
+Expected result is ten passing tests. Seven cover discovery, including both orderings of a mixed scan, legacy callers and device errors. Two of those seven are follow-up regressions: the same adapter instance refreshes its results across complete, incomplete and complete scans with a replacement device; and a complete scan preserves both signer identities for status-aware and legacy callers. Three tests check default path handling with mocked platforms.
 
 ## Bitcoin Core
 
@@ -35,7 +35,7 @@ git apply "$research/patches/core.patch"
 
 Build this prototype with wallet, external signer and IPC support following its build documentation. Regenerate the Cap’n Proto bindings as part of the build. In an isolated functional test environment with the prototype’s test dependencies installed, the relevant tests are `rpc_signer.py`, `wallet_signer.py` and `wallet_signer_ipc.py`. Run them with the build’s functional test runner.
 
-The release check verified the files before and after patching against saved hashes, checked reverse application and Python syntax, and ran HWI’s eight tests. The 135 wallet checks are historical regtest evidence. This release check did not rebuild Core or run those three Core functional tests. IPC coverage used connected streams. A named listener, real devices and native Windows were outside the verified scope.
+The release check verified the files before and after patching against saved hashes, checked reverse application and Python syntax, and ran the original eight HWI tests. A follow-up run on the same pinned HWI revision passed all ten tests, including the two new mock-adapter regressions. The 135 wallet checks are historical regtest evidence. This release check did not rebuild Core or run those three Core functional tests. IPC coverage used connected streams. A named listener, real devices and native Windows were outside the verified scope.
 
 ## What changed
 

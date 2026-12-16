@@ -84,7 +84,7 @@ diff --git a/hwilib/ipc/schema/signer.capnp b/hwilib/ipc/schema/signer.capnp
 diff --git a/test/test_ipc.py b/test/test_ipc.py
 --- a/test/test_ipc.py
 +++ b/test/test_ipc.py
-@@ -7,10 +7,45 @@
+@@ -7,10 +7,82 @@
  
  import unittest
  from pathlib import Path
@@ -123,6 +123,43 @@ diff --git a/test/test_ipc.py b/test/test_ipc.py
 +        good = {"fingerprint": "00000001"}
 +        self.assertEqual(await self.scan([good], False), ("complete", [{"fingerprint": "00000001", "name": ""}]))
 +        self.assertEqual(await self.scan([good, {"error": "Unavailable"}], False), ("incomplete", []))
++
++    async def test_repeated_scans_refresh_results(self):
++        schema = SimpleNamespace(ExternalSignerService=SimpleNamespace(Server=object))
++        ready = {"fingerprint": "00000001", "model": "first"}
++        replacement = {"fingerprint": "00000002", "model": "replacement"}
++        failed = {"error": "Unavailable"}
++        first = {"fingerprint": "00000001", "name": "first"}
++        second = {"fingerprint": "00000002", "name": "replacement"}
++        for status_aware in (True, False):
++            with self.subTest(status_aware=status_aware):
++                service = _ipc.make_signer_server(schema, "", False)()
++                snapshots = [[ready], [ready, failed], [replacement]]
++                expected = [
++                    ("complete", [first]),
++                    ("incomplete", [first] if status_aware else []),
++                    ("complete", [second]),
++                ]
++                with patch.object(_ipc.commands, "enumerate", side_effect=snapshots) as provider:
++                    for status, signers in expected:
++                        ctx = SimpleNamespace(results=SimpleNamespace())
++                        opts = {"supportsStatus": True} if status_aware else {}
++                        await service.enumerate(chain="regtest", _context=ctx, **opts)
++                        self.assertEqual((ctx.results.status, ctx.results.signers), (status, signers))
++                    self.assertEqual(provider.call_count, len(snapshots))
++
++    async def test_complete_scan_keeps_all_signer_identities(self):
++        devices = [
++            {"fingerprint": "00000002", "model": "second"},
++            {"fingerprint": "00000001", "model": "first", "error": None},
++        ]
++        expected = [
++            {"fingerprint": "00000002", "name": "second"},
++            {"fingerprint": "00000001", "name": "first"},
++        ]
++        for awareness in (True, False):
++            with self.subTest(status_aware=awareness):
++                self.assertEqual(await self.scan(devices, awareness), ("complete", expected))
 +
 +    async def test_invalid_error(self):
 +        with self.assertRaises(ValueError):
